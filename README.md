@@ -1,16 +1,16 @@
 # FerroCAD app — published browser shell
 
-Publishes the FerroCAD browser shell at **https://ferrocad.github.io/app/**.
+Deploys the FerroCAD browser shell at **https://ferrocad.github.io/app/**.
 
-This repository holds no source: the shell, the build recipe
-(`crates/ferrocad_web_gpui/run.sh`) and the tests live in
-[`ferrocad/ferrocad`](https://github.com/ferrocad/ferrocad).
-`.github/workflows/pages.yml` checks that repository out, runs the same recipe a
-developer runs, and deploys `www/` with GitHub Pages.
+This repository holds no source and **builds nothing**. On a `v*` tag,
+[`ferrocad/ferrocad`](https://github.com/ferrocad/ferrocad)'s release workflow rebuilds
+the shell and replaces the rolling `web-latest` release asset
+(`ferrocad-web.tar.gz`). `.github/workflows/pages.yml` downloads that asset and deploys
+it.
 
 ## When it refreshes
 
-- **Nightly** at 05:17 UTC (docs publishes at 04:17).
+- **Nightly** at 05:17 UTC, to pick up the latest `web-latest` asset.
 - **On a push to this repository** (for example, a workflow change).
 - **Manually:** *Actions → Pages → Run workflow*.
 - A `repository_dispatch` of type `ferrocad-main` is accepted for an optional
@@ -18,11 +18,11 @@ developer runs, and deploys `www/` with GitHub Pages.
 
 ## One-time setup
 
-Settings → Pages → Source: **GitHub Actions**. The workflow also passes
-`enablement: true`, so it can enable Pages itself.
+Settings → Pages → Source: **GitHub Actions**.
 
-## Requirement
+## Source of truth
 
-`run.sh` builds the wasm module inside the pinned cross image and links the prebuilt
-OCCT kernel, and it builds `--locked`. `ferrocad/ferrocad` must therefore have an
-up-to-date `Cargo.lock` (the `0.1.5` bump left it stale until it is regenerated).
+`ferrocad/ferrocad`'s `release.yml` `web` job runs
+`crates/ferrocad_web_gpui/run.sh --build-only` on a `v*` tag, packages `www/` as
+`ferrocad-web.tar.gz`, and publishes it to the rolling `web-latest` release. Nothing is
+compiled here.
