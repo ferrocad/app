@@ -8,6 +8,22 @@ name: Pages
 # deploy takes seconds. It is refreshed nightly, on a push here, and manually; a
 # `repository_dispatch` of type `ferrocad-main` is accepted for an optional token-based
 # hook later. No secrets are required.
+#
+# The asset is resolved through the REST API, not the
+# `releases/download/web-latest/…` URL. That URL answers with a 302 through a
+# mutable-tag cache, so just after an `--clobber` upload it can still serve the
+# previous tarball for a minute or two — which is how a deploy ends up publishing the
+# build before last. Asking the API for the asset id and downloading that id is
+# uncached, and the signed URL it redirects to is unique per request.
+#
+# A dispatch or a manual run can name the build it expects:
+#
+#   dispatch payload / inputs: {"asset_id": "<id>", "sha256": "<hex>"}   (optional)
+#
+# Either one turns a stale answer into a failed run that prints both values, instead
+# of a deploy of whatever the release happened to hold. The asset id, its
+# `updated_at` and the tarball's SHA-256 are logged and written to the step summary
+# either way, so a deployed site can be traced back to one build.
 
 on:
   push:
@@ -15,6 +31,15 @@ on:
   schedule:
     - cron: "17 5 * * *"   # nightly, after the docs build at 04:17
   workflow_dispatch:
+    inputs:
+      asset_id:
+        description: "Expected asset id of ferrocad-web.tar.gz (optional)"
+        required: false
+        type: string
+      sha256:
+        description: "Expected SHA-256 of ferrocad-web.tar.gz (optional)"
+        required: false
+        type: string
   repository_dispatch:
     types: [ferrocad-main]
 
@@ -33,23 +58,86 @@ jobs:
     steps:
       - name: Download the published site
         # `ferrocad/ferrocad`'s release workflow rebuilds the shell on a `v*` tag and
-        # replaces this rolling asset; this repository only deploys it.
+        # replaces this rolling asset; this repository only deploys it. The download
+        # is by asset id (see the note at the top), and the workspace is cleared
+        # first so a reused runner cannot leave an old hashed chunk beside the new
+        # ones.
+        env:
+          # `github.token` reads the API of a public repository without a secret; a
+          # PAT would be needed here only if `ferrocad/ferrocad` ever became private.
+          GH_TOKEN: ${{ github.token }}
+          EXPECTED_ASSET_ID: ${{ inputs.asset_id || github.event.client_payload.asset_id }}
+          EXPECTED_SHA256: ${{ inputs.sha256 || github.event.client_payload.sha256 }}
         run: |
-          set -eu
-          curl -fL --retry 3 -o web.tar.gz \
-            https://github.com/ferrocad/ferrocad/releases/download/web-latest/ferrocad-web.tar.gz
+          set -euo pipefail
+          rm -rf site web.tar.gz
           mkdir -p site
+
+          release="repos/ferrocad/ferrocad/releases/tags/web-latest"
+
+          # Uncached: the API answers the current asset, never a stale redirect.
+          asset_id=$(gh api "$release" \
+            --jq '.assets[] | select(.name == "ferrocad-web.tar.gz") | .id')
+          if [ -z "$asset_id" ]; then
+            echo "error: web-latest has no ferrocad-web.tar.gz" >&2
+            exit 1
+          fi
+          updated_at=$(gh api "$release" \
+            --jq '.assets[] | select(.name == "ferrocad-web.tar.gz") | .updated_at')
+
+          # A run that names the id it published catches the in-flight upload: the
+          # release still answers the previous asset until the clobber lands.
+          if [ -n "${EXPECTED_ASSET_ID:-}" ] && [ "$EXPECTED_ASSET_ID" != "$asset_id" ]; then
+            echo "error: web-latest answers asset $asset_id, expected $EXPECTED_ASSET_ID" >&2
+            echo "       the upload may still be in flight; re-run once it lands" >&2
+            exit 1
+          fi
+
+          gh api "repos/ferrocad/ferrocad/releases/assets/$asset_id" \
+            -H "Accept: application/octet-stream" > web.tar.gz
+
+          # Fail here, not in the deploy, when the answer is not a usable tarball.
+          test -s web.tar.gz
+          gzip -t web.tar.gz
+
+          checksum=$(sha256sum web.tar.gz | cut -d' ' -f1)
+          if [ -n "${EXPECTED_SHA256:-}" ] && [ "$EXPECTED_SHA256" != "$checksum" ]; then
+            echo "error: downloaded $checksum, expected $EXPECTED_SHA256" >&2
+            exit 1
+          fi
+
+          echo "web-latest asset $asset_id, updated $updated_at, sha256 $checksum"
+          {
+            echo "### Web asset"
+            echo ""
+            echo "| | |"
+            echo "| --- | --- |"
+            echo "| asset id | \`$asset_id\` |"
+            echo "| asset updated | \`$updated_at\` |"
+            echo "| tarball sha256 | \`$checksum\` |"
+          } >> "$GITHUB_STEP_SUMMARY"
+
           tar -xzf web.tar.gz -C site
+
+          # An empty extraction is a deploy of nothing; say so before `.nojekyll`
+          # makes the directory non-empty, instead of publishing an empty artifact.
+          if [ -z "$(ls -A site)" ]; then
+            echo "error: the tarball extracted to nothing" >&2
+            exit 1
+          fi
           touch site/.nojekyll
 
-      - uses: actions/configure-pages@v5
+      - uses: actions/configure-pages@v6
         with:
           # Enable Pages with the workflow token when it is not on yet.
           enablement: true
 
-      - uses: actions/upload-pages-artifact@v3
+      - uses: actions/upload-pages-artifact@v5
         with:
           path: site
+          # `.nojekyll` is a dotfile; keep it in the artifact (and any future dotfile
+          # the shell ships) rather than relying on the action's default.
+          include-hidden-files: true
 
   deploy:
     needs: build
@@ -59,4 +147,4 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - id: deployment
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
